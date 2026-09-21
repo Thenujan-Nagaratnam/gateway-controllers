@@ -1508,6 +1508,130 @@ func TestOnRequestHeaders_PreservesPreviousAuthContext(t *testing.T) {
 	}
 }
 
+// ─── OnUpstreamRequestBody (per-attempt failover) ──────────────────────────────
+
+func newUpstreamAttemptCtxForAuth(resolvedProvider string) *policy.UpstreamAttemptContext {
+	return &policy.UpstreamAttemptContext{
+		SharedContext:          &policy.SharedContext{Metadata: map[string]interface{}{}},
+		UpstreamRequestContext: &policy.UpstreamRequestContext{Name: "anthropic-upstream-cluster", URL: "https://api.anthropic.com"},
+		ResolvedProvider:       resolvedProvider,
+		Method:                 "POST",
+		Path:                   "/messages",
+		Body:                   &policy.Body{},
+	}
+}
+
+func TestOnUpstreamRequestBody_InjectsTokenWhenProviderMatches(t *testing.T) {
+	p := newTestPolicy()
+	p.providerID = "anthropic-upstream"
+	var calls int
+	p.tokenFunc = func(context.Context) (*Token, error) {
+		calls++
+		return &Token{AccessToken: "attempt-token"}, nil
+	}
+
+	upCtx := newUpstreamAttemptCtxForAuth("anthropic-upstream")
+	action := p.OnUpstreamRequestBody(context.Background(), upCtx, nil)
+
+	mods, ok := action.(policy.UpstreamRequestModifications)
+	if !ok {
+		t.Fatalf("expected UpstreamRequestModifications, got %T", action)
+	}
+	if got := mods.HeadersToSet["Authorization"]; got != "Bearer attempt-token" {
+		t.Errorf("unexpected Authorization header: %q", got)
+	}
+	if calls != 1 {
+		t.Errorf("expected exactly one token fetch, got %d", calls)
+	}
+	if upCtx.SharedContext.AuthContext == nil || !upCtx.SharedContext.AuthContext.Authenticated {
+		t.Error("expected AuthContext.Authenticated=true on success")
+	}
+}
+
+func TestOnUpstreamRequestBody_NoopWhenProviderDoesNotMatch(t *testing.T) {
+	p := newTestPolicy()
+	p.providerID = "anthropic-upstream"
+	var calls int
+	p.tokenFunc = func(context.Context) (*Token, error) {
+		calls++
+		return &Token{AccessToken: "should-not-be-used"}, nil
+	}
+
+	// This attempt resolved to the OpenAI primary, not this instance's own provider.
+	upCtx := newUpstreamAttemptCtxForAuth("openai-provider")
+	action := p.OnUpstreamRequestBody(context.Background(), upCtx, nil)
+
+	mods, ok := action.(policy.UpstreamRequestModifications)
+	if !ok {
+		t.Fatalf("expected UpstreamRequestModifications, got %T", action)
+	}
+	if mods.HeadersToSet != nil {
+		t.Errorf("expected a no-op action, got %+v", mods)
+	}
+	if calls != 0 {
+		t.Errorf("expected no token fetch for a non-matching provider, got %d calls", calls)
+	}
+}
+
+func TestOnUpstreamRequestBody_NoopWhenResolvedProviderEmpty(t *testing.T) {
+	// An empty ResolvedProvider means this attempt was never resolved via a
+	// failover chain at all - must stay a strict no-op.
+	p := newTestPolicy()
+	p.providerID = "anthropic-upstream"
+
+	upCtx := newUpstreamAttemptCtxForAuth("")
+	action := p.OnUpstreamRequestBody(context.Background(), upCtx, nil)
+
+	mods, ok := action.(policy.UpstreamRequestModifications)
+	if !ok {
+		t.Fatalf("expected UpstreamRequestModifications, got %T", action)
+	}
+	if mods.HeadersToSet != nil {
+		t.Errorf("expected a no-op action, got %+v", mods)
+	}
+}
+
+func TestOnUpstreamRequestBody_NoopWhenPolicyHasNoProviderID(t *testing.T) {
+	// A Policy instance never attached with a "providerId" param (any use of
+	// this policy outside the LlmProxy failover-auth path) must never fire at
+	// the upstream phase, even if some attempt happens to carry a
+	// ResolvedProvider value.
+	p := newTestPolicy()
+
+	upCtx := newUpstreamAttemptCtxForAuth("anthropic-upstream")
+	action := p.OnUpstreamRequestBody(context.Background(), upCtx, nil)
+
+	mods, ok := action.(policy.UpstreamRequestModifications)
+	if !ok {
+		t.Fatalf("expected UpstreamRequestModifications, got %T", action)
+	}
+	if mods.HeadersToSet != nil {
+		t.Errorf("expected a no-op action, got %+v", mods)
+	}
+}
+
+func TestOnUpstreamRequestBody_TokenFetchFailure_ReturnsImmediateResponse(t *testing.T) {
+	p := newTestPolicy()
+	p.providerID = "anthropic-upstream"
+	p.tokenFunc = func(context.Context) (*Token, error) {
+		return nil, errors.New("token endpoint returned invalid_client")
+	}
+
+	upCtx := newUpstreamAttemptCtxForAuth("anthropic-upstream")
+	action := p.OnUpstreamRequestBody(context.Background(), upCtx, nil)
+
+	resp, ok := action.(policy.ImmediateResponse)
+	if !ok {
+		t.Fatalf("expected ImmediateResponse on failure, got %T", action)
+	}
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("expected 502 Bad Gateway, got %d", resp.StatusCode)
+	}
+	if upCtx.SharedContext.AuthContext == nil || upCtx.SharedContext.AuthContext.Authenticated {
+		t.Error("expected AuthContext.Authenticated=false on failure")
+	}
+}
+
 // ─── buildTokenEndpointTransport ─────────────────────────────────────────────
 
 // generateTestCACert returns a throwaway self-signed cert's PEM content directly - tlsCaCert holds content, not a path.

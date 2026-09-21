@@ -12,3 +12,9 @@ require (
 	go.uber.org/atomic v1.11.0 // indirect
 	golang.org/x/sys v0.30.0 // indirect
 )
+
+// TEMPORARY (session-local): points at the api-platform worktree carrying the
+// unreleased UpstreamAttemptContext.ResolvedProvider field this file's
+// OnUpstreamRequestBody depends on. Must be removed once sdk/core cuts a real
+// release containing it.
+replace github.com/wso2/api-platform/sdk/core => /Users/thenujan/Desktop/Git-Repos/api-platform/.claude/worktrees/llm-model-failover/sdk/core

@@ -402,6 +402,15 @@ func (p oauth2Params) mode() string {
 	return ModeTokenEndpoint
 }
 
+// Compile-time proof that Policy participates in both the downstream
+// header-phase (existing) and upstream per-attempt (failover) dispatch.
+var (
+	_ policy.Policy                = (*Policy)(nil)
+	_ policy.RequestHeaderPolicy   = (*Policy)(nil)
+	_ policy.ResponseHeaderPolicy  = (*Policy)(nil)
+	_ policy.UpstreamRequestPolicy = (*Policy)(nil)
+)
+
 // Policy generates an upstream credential - either fetched via an OAuth2 grant
 // (client_credentials or password) or a directly-supplied static one - and
 // injects it into a configurable request header before forwarding.
@@ -429,6 +438,15 @@ type Policy struct {
 	// purgeStatusCodes are the upstream response codes that purge the cached token via
 	// tokenSource.Purge(). Empty disables response-phase processing entirely (see Mode()).
 	purgeStatusCodes map[int]struct{}
+
+	// providerID identifies which provider this instance authenticates, when attached
+	// as an LlmProxy provider/additionalProviders credential (see "providerId" param,
+	// injected by gateway-controller's proxyUpstreamAuthPolicy — empty for any other
+	// use of this policy). Compared against UpstreamAttemptContext.ResolvedProvider in
+	// OnUpstreamRequestBody so a resilience.failover attempt gets the right provider's
+	// token, not whichever instance's ExecutionCondition last happened to match
+	// downstream (ExecutionCondition is not evaluated for the upstream-attempt phase).
+	providerID string
 }
 
 // staticTokenSource always returns the same configured token, no endpoint call or caching
@@ -516,6 +534,7 @@ func GetPolicy(metadata policy.PolicyMetadata, params map[string]interface{}) (p
 		valuePrefix:      p.valuePrefix,
 		tokenSource:      tokenSource,
 		purgeStatusCodes: p.tokenPurgeStatusCodes,
+		providerID:       getStringParam(params, "providerId"),
 	}
 	pol.tokenFunc = pol.tokenSource.Token
 
@@ -739,16 +758,23 @@ func toURLValues(m map[string]string) url.Values {
 }
 
 // Mode returns the processing mode. Response headers are processed only when purgeStatusCodes is non-empty.
+// UpstreamRequestMode additionally opts into the upstream-attempt phase
+// (OnUpstreamRequestBody): when this instance's providerID matches a specific
+// resilience.failover attempt's ResolvedProvider, the token must be injected
+// fresh for that attempt — the downstream OnRequestHeaders path only ever
+// runs once, before Envoy has decided which provider will actually serve the
+// (possibly retried) request.
 func (p *Policy) Mode() policy.ProcessingMode {
 	responseHeaderMode := policy.HeaderModeSkip
 	if len(p.purgeStatusCodes) > 0 {
 		responseHeaderMode = policy.HeaderModeProcess
 	}
 	return policy.ProcessingMode{
-		RequestHeaderMode:  policy.HeaderModeProcess,
-		RequestBodyMode:    policy.BodyModeSkip,
-		ResponseHeaderMode: responseHeaderMode,
-		ResponseBodyMode:   policy.BodyModeSkip,
+		RequestHeaderMode:   policy.HeaderModeProcess,
+		RequestBodyMode:     policy.BodyModeSkip,
+		ResponseHeaderMode:  responseHeaderMode,
+		ResponseBodyMode:    policy.BodyModeSkip,
+		UpstreamRequestMode: policy.BodyModeBuffer,
 	}
 }
 
@@ -1023,6 +1049,36 @@ func (p *Policy) OnRequestHeaders(ctx context.Context, reqCtx *policy.RequestHea
 	}
 }
 
+// OnUpstreamRequestBody is OnRequestHeaders's per-attempt counterpart: it
+// injects this instance's token fresh for one specific resilience.failover
+// attempt, run only when that attempt's ResolvedProvider is this instance's
+// own providerID. An empty ResolvedProvider (this attempt was never resolved
+// via a failover chain) or a mismatched one is a strict no-op — never a
+// fallback to "run anyway" the way a bare downstream selection might, since
+// this method exists specifically for the multi-provider failover case where
+// several Policy instances (one per provider) can share a chain.
+func (p *Policy) OnUpstreamRequestBody(ctx context.Context, upCtx *policy.UpstreamAttemptContext, _ map[string]interface{}) policy.RequestAction {
+	if p.providerID == "" || !strings.EqualFold(upCtx.ResolvedProvider, p.providerID) {
+		return policy.UpstreamRequestModifications{}
+	}
+
+	slog.Debug("OAuth2Generator: authenticating failover attempt", "backend", upCtx.Name,
+		"mode", p.mode, "grantType", p.grantType, "tokenEndpoint", sanitizeEndpointForLogging(p.tokenEndpoint), "clientId", p.clientID)
+
+	tok, err := p.retrieveToken(ctx)
+	if err != nil {
+		return p.authFailure(upCtx.SharedContext, "failed to obtain upstream credential", err)
+	}
+
+	p.authSuccess(upCtx.SharedContext)
+
+	return policy.UpstreamRequestModifications{
+		HeadersToSet: map[string]string{
+			p.headerName: buildHeaderValue(p.valuePrefix, tok.AccessToken),
+		},
+	}
+}
+
 // OnResponseHeaders purges the cached token when the upstream responds with one of
 // purgeStatusCodes (default: 401). Doesn't retry the current request; only reached when
 // purgeStatusCodes is non-empty.
@@ -1074,7 +1130,13 @@ func (p *Policy) authProperties() map[string]string {
 // authFailure builds a 502 Bad Gateway ImmediateResponse for gateway-side credential-acquisition
 // failures. 502 (not 401) is deliberate: it's the gateway's own upstream credentials or the token
 // endpoint that failed, not a client-auth rejection.
-func (p *Policy) authFailure(shared *policy.SharedContext, reason string, cause error) policy.RequestHeaderAction {
+//
+// Returns the concrete policy.ImmediateResponse (not one of the narrower
+// RequestHeaderAction/RequestAction interfaces) so both OnRequestHeaders
+// (downstream, header-phase) and OnUpstreamRequestBody (per-attempt,
+// body-phase) can return it directly — ImmediateResponse satisfies both
+// interfaces, mirroring aws-authentication's shared authFailure/authSuccess.
+func (p *Policy) authFailure(shared *policy.SharedContext, reason string, cause error) policy.ImmediateResponse {
 	slog.Error("OAuth2Generator: credential acquisition failed", "reason", reason, "error", redactURLCredentials(cause.Error()),
 		"mode", p.mode, "grantType", p.grantType, "tokenEndpoint", sanitizeEndpointForLogging(p.tokenEndpoint), "clientId", p.clientID)
 
