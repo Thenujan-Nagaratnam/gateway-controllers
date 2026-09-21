@@ -19,7 +19,9 @@
 package openaitoanthropic
 
 import (
+	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	policy "github.com/wso2/api-platform/sdk/core/policy/v1alpha2"
@@ -190,6 +192,216 @@ func TestConvertUserContent_MalformedBlocks(t *testing.T) {
 	}
 	if block := blocks[0].(map[string]interface{}); block["text"] != "valid" {
 		t.Errorf("unexpected surviving block: %v", block)
+	}
+}
+
+// ─── Upstream (per-attempt) phase tests ────────────────────────────────────
+
+func newUpstreamAttemptCtx(resolvedModel, resolvedProvider string, body []byte, original []byte, statusCode int) *policy.UpstreamAttemptContext {
+	return &policy.UpstreamAttemptContext{
+		SharedContext:          &policy.SharedContext{Metadata: map[string]interface{}{}},
+		UpstreamRequestContext: &policy.UpstreamRequestContext{Name: "anthropic-upstream-cluster", URL: "https://api.anthropic.com", BasePath: "/v1"},
+		ResolvedModel:          resolvedModel,
+		ResolvedProvider:       resolvedProvider,
+		Method:                 "POST",
+		Path:                   "/chat/completions",
+		Body:                   &policy.Body{Content: body, Present: len(body) > 0, EndOfStream: true},
+		OriginalRequestRaw:     original,
+		ResponseStatusCode:     statusCode,
+	}
+}
+
+func TestOnUpstreamRequestBody_TranslatesWhenProviderMatches(t *testing.T) {
+	p := &TranslatorPolicy{params: PolicyParams{Model: "claude-fallback", ProviderID: "anthropic-upstream", AnthropicVersion: DefaultAnthropicVersion}}
+	original := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
+	upCtx := newUpstreamAttemptCtx("claude-3-5-sonnet-20241022", "anthropic-upstream", nil, original, 0)
+
+	action := p.OnUpstreamRequestBody(context.Background(), upCtx, nil)
+
+	mods, ok := action.(policy.UpstreamRequestModifications)
+	if !ok {
+		t.Fatalf("expected UpstreamRequestModifications, got %T", action)
+	}
+	if mods.Path == nil || *mods.Path != AnthropicMessagesPath {
+		t.Fatalf("expected path %q, got %v", AnthropicMessagesPath, mods.Path)
+	}
+	var body map[string]interface{}
+	if err := json.Unmarshal(mods.Body, &body); err != nil {
+		t.Fatalf("body is not valid JSON: %v", err)
+	}
+	// ResolvedModel (the failover-resolved attempt's model) must win over the
+	// policy's own static params.Model.
+	if body["model"] != "claude-3-5-sonnet-20241022" {
+		t.Errorf("expected resolved model to win, got %v", body["model"])
+	}
+}
+
+func TestOnUpstreamRequestBody_FallsBackToParamsModelWhenResolvedModelEmpty(t *testing.T) {
+	p := &TranslatorPolicy{params: PolicyParams{Model: "claude-static", ProviderID: "anthropic-upstream"}}
+	original := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
+	upCtx := newUpstreamAttemptCtx("", "anthropic-upstream", nil, original, 0)
+
+	action := p.OnUpstreamRequestBody(context.Background(), upCtx, nil)
+
+	mods, ok := action.(policy.UpstreamRequestModifications)
+	if !ok {
+		t.Fatalf("expected UpstreamRequestModifications, got %T", action)
+	}
+	var body map[string]interface{}
+	_ = json.Unmarshal(mods.Body, &body)
+	if body["model"] != "claude-static" {
+		t.Errorf("expected params.Model fallback, got %v", body["model"])
+	}
+}
+
+func TestOnUpstreamRequestBody_NoopWhenProviderDoesNotMatch(t *testing.T) {
+	p := &TranslatorPolicy{params: PolicyParams{Model: "claude", ProviderID: "anthropic-upstream"}}
+	original := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
+	// The attempt resolved to the OpenAI primary, not this transformer's provider.
+	upCtx := newUpstreamAttemptCtx("gpt-4o", "openai-provider", nil, original, 0)
+
+	action := p.OnUpstreamRequestBody(context.Background(), upCtx, nil)
+
+	mods, ok := action.(policy.UpstreamRequestModifications)
+	if !ok {
+		t.Fatalf("expected UpstreamRequestModifications, got %T", action)
+	}
+	if mods.Body != nil || mods.Path != nil {
+		t.Errorf("expected a no-op action, got %+v", mods)
+	}
+}
+
+func TestOnUpstreamRequestBody_NoopWhenResolvedProviderEmpty(t *testing.T) {
+	// Unlike the downstream OnRequestBody (empty selection = single-provider
+	// mode, run anyway), an empty ResolvedProvider at the upstream phase means
+	// this attempt was never resolved via a failover chain at all — must stay
+	// a strict no-op, not fall back to running.
+	p := &TranslatorPolicy{params: PolicyParams{Model: "claude", ProviderID: "anthropic-upstream"}}
+	upCtx := newUpstreamAttemptCtx("", "", nil, []byte(`{"messages":[]}`), 0)
+
+	action := p.OnUpstreamRequestBody(context.Background(), upCtx, nil)
+
+	mods, ok := action.(policy.UpstreamRequestModifications)
+	if !ok {
+		t.Fatalf("expected UpstreamRequestModifications, got %T", action)
+	}
+	if mods.Body != nil {
+		t.Errorf("expected a no-op action for an empty ResolvedProvider, got body=%s", mods.Body)
+	}
+}
+
+func TestOnUpstreamRequestBody_InvalidJSON_ReturnsErrorResponse(t *testing.T) {
+	p := &TranslatorPolicy{params: PolicyParams{Model: "claude", ProviderID: "anthropic-upstream"}}
+	upCtx := newUpstreamAttemptCtx("claude", "anthropic-upstream", nil, []byte(`not json`), 0)
+
+	action := p.OnUpstreamRequestBody(context.Background(), upCtx, nil)
+
+	imm, ok := action.(policy.ImmediateResponse)
+	if !ok {
+		t.Fatalf("expected ImmediateResponse for invalid JSON, got %T", action)
+	}
+	if imm.StatusCode != 400 {
+		t.Errorf("expected 400, got %d", imm.StatusCode)
+	}
+}
+
+func TestOnUpstreamResponseBody_TranslatesJSONWhenProviderMatches(t *testing.T) {
+	p := &TranslatorPolicy{params: PolicyParams{Model: "claude", ProviderID: "anthropic-upstream"}}
+	anthropicBody := []byte(`{"id":"msg_1","type":"message","role":"assistant",` +
+		`"content":[{"type":"text","text":"Hi there"}],` +
+		`"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}`)
+	upCtx := newUpstreamAttemptCtx("claude-3-5-sonnet-20241022", "anthropic-upstream", anthropicBody, nil, 200)
+
+	action := p.OnUpstreamResponseBody(context.Background(), upCtx, nil)
+
+	mods, ok := action.(policy.DownstreamResponseModifications)
+	if !ok {
+		t.Fatalf("expected DownstreamResponseModifications, got %T", action)
+	}
+	var out map[string]interface{}
+	if err := json.Unmarshal(mods.Body, &out); err != nil {
+		t.Fatalf("translated body not JSON: %v", err)
+	}
+	choices, _ := out["choices"].([]interface{})
+	if len(choices) != 1 {
+		t.Fatalf("expected 1 choice, got %v", out["choices"])
+	}
+}
+
+func TestOnUpstreamResponseBody_ErrorStatusTranslatesToOpenAIErrorShape(t *testing.T) {
+	p := &TranslatorPolicy{params: PolicyParams{Model: "claude", ProviderID: "anthropic-upstream"}}
+	upCtx := newUpstreamAttemptCtx("claude", "anthropic-upstream", []byte(`{"error":{"message":"overloaded"}}`), nil, 529)
+
+	action := p.OnUpstreamResponseBody(context.Background(), upCtx, nil)
+
+	mods, ok := action.(policy.DownstreamResponseModifications)
+	if !ok {
+		t.Fatalf("expected DownstreamResponseModifications, got %T", action)
+	}
+	var out map[string]interface{}
+	if err := json.Unmarshal(mods.Body, &out); err != nil {
+		t.Fatalf("translated body not JSON: %v", err)
+	}
+	if _, hasError := out["error"]; !hasError {
+		t.Errorf("expected an OpenAI-shaped error body, got %v", out)
+	}
+}
+
+func TestOnUpstreamResponseBody_NoopWhenProviderDoesNotMatch(t *testing.T) {
+	p := &TranslatorPolicy{params: PolicyParams{Model: "claude", ProviderID: "anthropic-upstream"}}
+	upCtx := newUpstreamAttemptCtx("gpt-4o", "openai-provider", []byte(`{"choices":[]}`), nil, 200)
+
+	action := p.OnUpstreamResponseBody(context.Background(), upCtx, nil)
+
+	mods, ok := action.(policy.DownstreamResponseModifications)
+	if !ok {
+		t.Fatalf("expected DownstreamResponseModifications, got %T", action)
+	}
+	if mods.Body != nil {
+		t.Errorf("expected a no-op action, got body=%s", mods.Body)
+	}
+}
+
+func TestOnUpstreamResponseBody_TranslatesBufferedSSE(t *testing.T) {
+	p := &TranslatorPolicy{params: PolicyParams{Model: "claude", ProviderID: "anthropic-upstream"}}
+	sse := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-3-5-sonnet-20241022\",\"usage\":{\"input_tokens\":1}}}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	upCtx := newUpstreamAttemptCtx("claude-3-5-sonnet-20241022", "anthropic-upstream", []byte(sse), nil, 200)
+
+	action := p.OnUpstreamResponseBody(context.Background(), upCtx, nil)
+
+	mods, ok := action.(policy.DownstreamResponseModifications)
+	if !ok {
+		t.Fatalf("expected DownstreamResponseModifications, got %T", action)
+	}
+	if mods.HeadersToSet["content-type"] != "text/event-stream" {
+		t.Errorf("expected SSE content-type header, got %v", mods.HeadersToSet)
+	}
+	if !strings.Contains(string(mods.Body), "chat.completion.chunk") {
+		t.Errorf("expected translated OpenAI SSE chunks, got %s", mods.Body)
+	}
+}
+
+func TestShouldRunUpstreamForResolved(t *testing.T) {
+	p := &TranslatorPolicy{params: PolicyParams{ProviderID: "anthropic-upstream"}}
+	cases := []struct {
+		name     string
+		resolved string
+		want     bool
+	}{
+		{"matching provider", "anthropic-upstream", true},
+		{"case-insensitive match", "Anthropic-Upstream", true},
+		{"different provider", "openai-provider", false},
+		{"empty resolved provider", "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := p.shouldRunUpstreamForResolved(c.resolved); got != c.want {
+				t.Errorf("shouldRunUpstreamForResolved(%q) = %v, want %v", c.resolved, got, c.want)
+			}
+		})
 	}
 }
 

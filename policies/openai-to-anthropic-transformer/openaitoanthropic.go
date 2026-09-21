@@ -44,6 +44,8 @@ var (
 	_ policy.ResponseHeaderPolicy    = (*TranslatorPolicy)(nil)
 	_ policy.ResponsePolicy          = (*TranslatorPolicy)(nil)
 	_ policy.StreamingResponsePolicy = (*TranslatorPolicy)(nil)
+	_ policy.UpstreamRequestPolicy   = (*TranslatorPolicy)(nil)
+	_ policy.UpstreamResponsePolicy  = (*TranslatorPolicy)(nil)
 )
 
 type PolicyParams struct {
@@ -69,12 +71,25 @@ func GetPolicy(_ policy.PolicyMetadata, rawParams map[string]interface{}) (polic
 // mode on the response body so Anthropic's SSE events can be translated
 // chunk-by-chunk. The kernel falls back to the buffered OnResponseBody path
 // automatically when the upstream response is not a stream.
+//
+// UpstreamRequestMode/UpstreamResponseMode additionally opt into the
+// upstream-attempt phase (OnUpstreamRequestBody/OnUpstreamResponseBody):
+// when this transformer's provider is the RESOLVED target of a specific
+// resilience.failover attempt — a per-attempt selection distinct from
+// OnRequestBody's once-per-client-request, model-round-robin-driven
+// selection — translation must happen fresh for that attempt. Streaming is
+// not supported at the upstream phase (see UpstreamResponseMode's own
+// doc comment in the SDK), so a buffered Anthropic SSE response reaching
+// OnUpstreamResponseBody is translated via the same buffered-SSE path
+// OnResponseBody already uses as its non-streaming fallback.
 func (p *TranslatorPolicy) Mode() policy.ProcessingMode {
 	return policy.ProcessingMode{
-		RequestHeaderMode:  policy.HeaderModeSkip,
-		RequestBodyMode:    policy.BodyModeBuffer,
-		ResponseHeaderMode: policy.HeaderModeProcess,
-		ResponseBodyMode:   policy.BodyModeStream,
+		RequestHeaderMode:    policy.HeaderModeSkip,
+		RequestBodyMode:      policy.BodyModeBuffer,
+		ResponseHeaderMode:   policy.HeaderModeProcess,
+		ResponseBodyMode:     policy.BodyModeStream,
+		UpstreamRequestMode:  policy.BodyModeBuffer,
+		UpstreamResponseMode: policy.BodyModeBuffer,
 	}
 }
 
@@ -167,6 +182,105 @@ func (p *TranslatorPolicy) OnResponseBody(
 
 	slog.Debug(PolicyName+": translating response", "status", respCtx.ResponseStatus)
 	return translateResponse(body, respCtx.ResponseStatus, p.params.Model)
+}
+
+// ─── Upstream (per-attempt) phase ─────────────────────────────────────────────
+
+// OnUpstreamRequestBody translates one specific resilience.failover attempt's
+// request into Anthropic's shape, when that attempt was resolved to this
+// transformer's own provider. Unlike OnRequestBody (selected once, downstream,
+// via SharedContext.Metadata for model-round-robin), the failover mechanism
+// resolves a fresh provider/model per Envoy retry attempt, surfaced as
+// upCtx.ResolvedProvider/ResolvedModel — so this reads OriginalRequestRaw
+// (the client's actual request, never a possibly-already-mutated Body) and
+// re-translates on every attempt this transformer owns, including a retry
+// that lands back here after an earlier attempt against a different provider.
+func (p *TranslatorPolicy) OnUpstreamRequestBody(
+	_ context.Context,
+	upCtx *policy.UpstreamAttemptContext,
+	_ map[string]interface{},
+) policy.RequestAction {
+	if !p.shouldRunUpstreamForResolved(upCtx.ResolvedProvider) {
+		return policy.UpstreamRequestModifications{}
+	}
+
+	var payload map[string]interface{}
+	if err := json.Unmarshal(upCtx.OriginalRequestRaw, &payload); err != nil {
+		return errResponse(400, fmt.Sprintf("Invalid JSON in request body: %s", err.Error()))
+	}
+
+	model := upCtx.ResolvedModel
+	if model == "" {
+		model = p.params.Model
+	}
+	if model == "" {
+		return errResponse(400, "'model' policy parameter is required for Anthropic translation.")
+	}
+
+	slog.Debug(PolicyName+": translating failover attempt request",
+		"providerId", p.params.ProviderID, "model", model, "backend", upCtx.Name)
+
+	mods, err := translateBody(payload, model, p.params)
+	if err != nil {
+		return errResponse(500, "failed to marshal Anthropic body: "+err.Error())
+	}
+	return mods
+}
+
+// OnUpstreamResponseBody translates this attempt's Anthropic response back
+// to OpenAI shape before it flows downstream — the per-attempt counterpart to
+// OnResponseBody/OnResponseBodyChunk, run only when this attempt's resolved
+// provider is this transformer's own. Streaming is not available at the
+// upstream phase, so a buffered SSE body is handled the same way
+// OnResponseBody's own non-streaming fallback already does.
+func (p *TranslatorPolicy) OnUpstreamResponseBody(
+	_ context.Context,
+	upCtx *policy.UpstreamAttemptContext,
+	_ map[string]interface{},
+) policy.ResponseAction {
+	if !p.shouldRunUpstreamForResolved(upCtx.ResolvedProvider) {
+		return policy.DownstreamResponseModifications{}
+	}
+	if upCtx.Body == nil || !upCtx.Body.Present || len(upCtx.Body.Content) == 0 {
+		return policy.DownstreamResponseModifications{}
+	}
+
+	model := upCtx.ResolvedModel
+	if model == "" {
+		model = p.params.Model
+	}
+
+	body := upCtx.Body.Content
+	// No response content-type is available at the upstream phase (Envoy's
+	// ResponseHeaders aren't threaded into UpstreamAttemptContext today), so
+	// isSSEResponse("", body) relies entirely on its own body-sniffing
+	// fallback — the same one an empty content-type already triggers below.
+	if isSSEResponse("", body) {
+		slog.Debug(PolicyName+": translating buffered SSE failover attempt response", "status", upCtx.ResponseStatusCode)
+		state := newStreamState(model, requestID(upCtx.SharedContext), upCtx.ResponseStatusCode)
+		sse, _ := translateSSEChunk(state, body, true)
+		return policy.DownstreamResponseModifications{
+			Body:            sse,
+			HeadersToSet:    map[string]string{"content-type": "text/event-stream"},
+			HeadersToRemove: []string{"content-length"},
+		}
+	}
+
+	slog.Debug(PolicyName+": translating failover attempt response", "status", upCtx.ResponseStatusCode)
+	return translateResponse(body, upCtx.ResponseStatusCode, model)
+}
+
+// shouldRunUpstreamForResolved reports whether this attempt's resolved
+// provider (set only for a request routed through a declared
+// resilience.failover chain — see policy-engine's resolveBackend) is this
+// transformer's own. Deliberately stricter than shouldRunForSelected: an
+// empty resolvedProvider at the upstream phase means "this attempt was not
+// resolved via failover at all" (a real, different attempt reaching this
+// filter for an unrelated reason, e.g. AWS signing sharing the same
+// upstream ext_proc attachment) — never "single-provider mode, run anyway"
+// the way an empty downstream selection does.
+func (p *TranslatorPolicy) shouldRunUpstreamForResolved(resolvedProvider string) bool {
+	return resolvedProvider != "" && strings.EqualFold(resolvedProvider, p.params.ProviderID)
 }
 
 // ─── Streaming response phase ─────────────────────────────────────────────────
