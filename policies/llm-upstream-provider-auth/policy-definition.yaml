@@ -1,0 +1,45 @@
+name: llm-upstream-provider-auth
+version: v1.0.0
+description: |
+  Injects a static api-key credential into one specific resilience.failover
+  attempt, scoped to a single provider. Internal counterpart to the
+  downstream "set-headers"-based provider credential, which only runs once
+  per client request and cannot know in advance which provider will actually
+  serve a request that is allowed to retry across providers. Not intended for
+  direct end-user configuration.
+
+parameters:
+  type: object
+  additionalProperties: false
+  properties:
+    header:
+      type: string
+      x-wso2-policy-advanced-param: false
+      description: The header name to set on the matched attempt.
+      minLength: 1
+      maxLength: 256
+      pattern: "^[a-zA-Z0-9-_]+$"
+    value:
+      type: string
+      x-wso2-policy-advanced-param: false
+      description: The header value to set.
+      maxLength: 8192
+    providerId:
+      type: string
+      x-wso2-policy-advanced-param: false
+      description: >
+        The provider (LlmProxy primary or additionalProviders[].as/.id) this
+        instance's credential belongs to. Matched against the resolved
+        attempt's provider identity; a mismatch is a no-op.
+      minLength: 1
+      maxLength: 100
+  required:
+  - header
+  - value
+  - providerId
+  resolve:
+  - value
+
+systemParameters:
+  type: object
+  properties: {}
