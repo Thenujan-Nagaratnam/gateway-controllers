@@ -151,243 +151,36 @@ func TestOnFault_RecoversFromPanic(t *testing.T) {
 	}
 }
 
-// ── US1: a rejection on an LLM API becomes the OpenAI envelope ────────────────
-
-func TestOnFault_US1_RejectionBecomesEnvelope(t *testing.T) {
-	cases := []struct {
-		name     string
-		kind     policy.APIKind
-		status   int
-		fault    *policy.FaultDetails
-		wantType string
-		wantCode interface{}
-	}{
-		{"guardrail on a provider", policy.APIKindLlmProvider, 422,
-			&policy.FaultDetails{Type: policy.FaultTypeGuardrail, Code: "906201", Message: "Word count exceeds the allowed range"},
-			"invalid_request_error", "906201"},
-		{"guardrail on a proxy", policy.APIKindLlmProxy, 422,
-			&policy.FaultDetails{Type: policy.FaultTypeGuardrail, Code: "906201", Message: "Word count exceeds the allowed range"},
-			"invalid_request_error", "906201"},
-		{"authentication", policy.APIKindLlmProvider, 401,
-			&policy.FaultDetails{Type: policy.FaultTypeAuthentication, Code: "900902", Message: "Invalid or expired credentials."},
-			"authentication_error", "900902"},
-		{"throttling", policy.APIKindLlmProvider, 429,
-			&policy.FaultDetails{Type: policy.FaultTypeThrottling, Code: "900800", Message: "Rate limit exceeded"},
-			"rate_limit_error", "900800"},
-		{"no fault description", policy.APIKindLlmProvider, 403, nil,
-			"permission_error", nil},
+// The behaviour itself is tested in sdk/core/utils/openaierror. These check that the policy
+// reaches it, with its configured limit.
+func TestOnFault_DelegatesToTheSharedFormatter(t *testing.T) {
+	c := faultCase{
+		kind: policy.APIKindLlmProvider, source: policy.FaultSourceGateway, policy: "word-count-guardrail",
+		status: 422, body: []byte(`{"message":"Too many words"}`),
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			resp := run(t, mustPolicy(t, nil), faultCase{
-				kind: tc.kind, source: policy.FaultSourceGateway, policy: "some-policy",
-				status: tc.status, fault: tc.fault,
-			})
-			if resp == nil {
-				t.Fatalf("expected the error to be reshaped")
-			}
-			if resp.StatusCode != nil {
-				t.Fatalf("the status must never change, got %d", *resp.StatusCode)
-			}
-			if resp.Final {
-				t.Fatalf("must not end the fault chain: later entries keep the last word")
-			}
-			if resp.HeadersToSet["content-type"] != "application/json" {
-				t.Fatalf("content-type must be application/json, got %v", resp.HeadersToSet)
-			}
-			e := decodeEnvelope(t, resp.Body)
-			if e["type"] != tc.wantType || e["code"] != tc.wantCode {
-				t.Fatalf("type/code = %v/%v, want %v/%v", e["type"], e["code"], tc.wantType, tc.wantCode)
-			}
-			if tc.fault != nil && e["message"] != tc.fault.Message {
-				t.Fatalf("message = %v, want the fault's message %q", e["message"], tc.fault.Message)
-			}
-		})
+	resp := run(t, mustPolicy(t, nil), c)
+	if resp == nil {
+		t.Fatalf("expected the envelope")
 	}
-}
-
-func TestOnFault_US1_RemovesContentEncodingOnlyWhenPresent(t *testing.T) {
-	p := mustPolicy(t, nil)
-	base := faultCase{kind: policy.APIKindLlmProvider, source: policy.FaultSourceGateway, policy: "x", status: 422}
-
-	if resp := run(t, p, base); len(resp.HeadersToRemove) != 0 {
-		t.Fatalf("nothing to remove without content-encoding, got %v", resp.HeadersToRemove)
+	if e := decodeEnvelope(t, resp.Body); e["message"] != "Too many words" || e["type"] != "invalid_request_error" {
+		t.Fatalf("unexpected envelope %s", resp.Body)
 	}
 
-	enc := base
-	enc.headers = map[string][]string{"Content-Encoding": {"gzip"}}
-	enc.body = []byte{0x1f, 0x8b, 0x08}
-	resp := run(t, p, enc)
-	if len(resp.HeadersToRemove) != 1 || resp.HeadersToRemove[0] != "content-encoding" {
-		t.Fatalf("the replacement body is plain JSON; content-encoding must go, got %v", resp.HeadersToRemove)
-	}
-}
-
-// ── US2: nothing changes unless the API is an LLM API that opted in ───────────
-
-func TestOnFault_US2_NonLLMKindsAreUntouched(t *testing.T) {
-	p := mustPolicy(t, nil)
-	for _, kind := range []policy.APIKind{
-		policy.APIKindRestApi, policy.APIKindMCP, policy.APIKindWebSubApi,
-		policy.APIKindGraphQL, policy.APIKindAgent, "",
-	} {
-		t.Run(string(kind), func(t *testing.T) {
-			resp := run(t, p, faultCase{
-				kind: kind, source: policy.FaultSourceGateway, policy: "word-count-guardrail",
-				status: 422, body: []byte(`{"message":"Too many words"}`),
-				fault: &policy.FaultDetails{Type: policy.FaultTypeGuardrail, Message: "Too many words"},
-			})
-			if resp != nil {
-				t.Fatalf("a %q API must be left alone, got %+v", kind, resp)
-			}
-		})
-	}
-}
-
-func TestOnFault_US2_CommittedResponseIsUntouched(t *testing.T) {
-	resp := run(t, mustPolicy(t, nil), faultCase{
-		kind: policy.APIKindLlmProvider, source: policy.FaultSourceGateway, policy: "x",
-		status: 200, committed: true,
-	})
-	if resp != nil {
-		t.Fatalf("a response already streaming to the client cannot be reshaped, got %+v", resp)
-	}
-}
-
-// ── US3: the rejecting policy's own reason survives ───────────────────────────
-
-func TestOnFault_US3_MessageSources(t *testing.T) {
-	p := mustPolicy(t, nil)
-	base := faultCase{kind: policy.APIKindLlmProvider, source: policy.FaultSourceGateway, policy: "x"}
-
-	legacy := base
-	legacy.status = 422
-	legacy.body = []byte(`{"message":"Too many words"}`)
-	e := decodeEnvelope(t, run(t, p, legacy).Body)
-	if e["message"] != "Too many words" || e["type"] != "invalid_request_error" {
-		t.Fatalf("the policy's own message must survive, got %v", e)
+	// maxInspectBytes reaches the formatter: 0 disables message recovery.
+	zero := mustPolicy(t, map[string]interface{}{"fault": map[string]interface{}{"maxInspectBytes": 0}})
+	if e := decodeEnvelope(t, run(t, zero, c).Body); e["message"] != "Unprocessable Entity" {
+		t.Fatalf("maxInspectBytes 0 must disable recovery, got %v", e["message"])
 	}
 
-	described := legacy
-	described.fault = &policy.FaultDetails{Message: "from the fault"}
-	if e := decodeEnvelope(t, run(t, p, described).Body); e["message"] != "from the fault" {
-		t.Fatalf("Fault.Message outranks the body, got %v", e["message"])
+	// Non-LLM kinds and backend errors are left alone.
+	rest := c
+	rest.kind = policy.APIKindRestApi
+	if run(t, mustPolicy(t, nil), rest) != nil {
+		t.Fatalf("a RestApi error must be left alone")
 	}
-
-	bare := base
-	bare.status = 503
-	if e := decodeEnvelope(t, run(t, p, bare).Body); e["message"] != "Service Unavailable" {
-		t.Fatalf("with nothing else, the status text is the message, got %v", e["message"])
-	}
-
-	guard := base
-	guard.status = 422
-	guard.body = []byte(guardrailBody)
-	e = decodeEnvelope(t, run(t, p, guard).Body)
-	if e["message"] != "Violation of applied word count constraints detected" {
-		t.Fatalf("a shipped guardrail's reason must survive, got %v", e["message"])
-	}
-	if _, ok := e["guardrail"].(map[string]interface{}); !ok {
-		t.Fatalf("the guardrail's assessment must be carried inside error, got %v", e)
-	}
-
-	// A guardrail block on the fault outranks the one lifted from the body.
-	guard.fault = &policy.FaultDetails{Guardrail: &policy.GuardrailDetails{InterveningGuardrail: "from-fault"}}
-	e = decodeEnvelope(t, run(t, p, guard).Body)
-	if g := e["guardrail"].(map[string]interface{}); g["interveningGuardrail"] != "from-fault" {
-		t.Fatalf("Fault.Guardrail must win over the body, got %v", g)
-	}
-}
-
-// ── US4: router failures are formatted, the backend's own errors are not ──────
-
-func TestOnFault_US4_Source(t *testing.T) {
-	p := mustPolicy(t, nil)
-	cases := []struct {
-		name       string
-		source     string
-		policyName string
-		status     int
-		fault      *policy.FaultDetails
-		body       []byte
-		formatted  bool
-		wantCode   interface{}
-	}{
-		{"gateway rejection", policy.FaultSourceGateway, "api-key-auth", 401, nil, nil, true, nil},
-		{"router failure", policy.FaultSourceRouter, "", 503,
-			&policy.FaultDetails{Type: policy.FaultTypeUpstream, Code: "303001"}, []byte("no healthy upstream"), true, "303001"},
-		{"backend error", policy.FaultSourceBackend, "", 400, nil, []byte(`{"error":{"message":"bad model"}}`), false, nil},
-		{"backend error with a fault", policy.FaultSourceBackend, "", 500,
-			&policy.FaultDetails{Type: policy.FaultTypeUpstream}, nil, false, nil},
-		{"no route", policy.FaultSourceNoRoute, "", 404, nil, nil, false, nil},
-		{"unknown provenance, no policy", policy.FaultSourceUnknown, "", 503, nil, nil, false, nil},
-		{"unknown provenance, policy rejection", policy.FaultSourceUnknown, "api-key-auth", 401, nil, nil, true, nil},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			resp := run(t, p, faultCase{
-				kind: policy.APIKindLlmProvider, source: tc.source, policy: tc.policyName,
-				status: tc.status, fault: tc.fault, body: tc.body,
-			})
-			if !tc.formatted {
-				if resp != nil {
-					t.Fatalf("must pass through unchanged, got %s", resp.Body)
-				}
-				return
-			}
-			if resp == nil {
-				t.Fatalf("expected the error to be reshaped")
-			}
-			e := decodeEnvelope(t, resp.Body)
-			if e["code"] != tc.wantCode {
-				t.Fatalf("code = %v, want %v", e["code"], tc.wantCode)
-			}
-			if tc.source == policy.FaultSourceRouter {
-				if e["type"] != "server_error" || e["message"] != "no healthy upstream" {
-					t.Fatalf("router failure rendered as %v", e)
-				}
-			}
-		})
-	}
-}
-
-// ── US5: idempotent, so it composes with itself and with other fault policies ─
-
-func TestOnFault_US5_Idempotent(t *testing.T) {
-	p := mustPolicy(t, nil)
-	first := run(t, p, faultCase{
-		kind: policy.APIKindLlmProvider, source: policy.FaultSourceGateway, policy: "x",
-		status: 422, body: []byte(guardrailBody),
-	})
-	if first == nil {
-		t.Fatalf("the first run must reshape the body")
-	}
-	second := run(t, p, faultCase{
-		kind: policy.APIKindLlmProvider, source: policy.FaultSourceGateway, policy: "x",
-		status: 422, body: first.Body, headers: map[string][]string{"content-type": {"application/json"}},
-	})
-	if second != nil {
-		t.Fatalf("an OpenAI envelope must be left as it is, got %s", second.Body)
-	}
-}
-
-func TestOnFault_US5_EnvelopeWrittenByAnotherFaultPolicyIsKept(t *testing.T) {
-	resp := run(t, mustPolicy(t, nil), faultCase{
-		kind: policy.APIKindLlmProxy, source: policy.FaultSourceGateway, policy: "x", status: 400,
-		body: []byte(`{"error":{"message":"custom","type":"invalid_request_error","param":"model","code":"custom_1"}}`),
-	})
-	if resp != nil {
-		t.Fatalf("an envelope another entry wrote must not be rewritten, got %s", resp.Body)
-	}
-}
-
-func TestOnFault_US5_IdempotentEvenWithInspectionDisabled(t *testing.T) {
-	p := mustPolicy(t, map[string]interface{}{"fault": map[string]interface{}{"maxInspectBytes": 0}})
-	resp := run(t, p, faultCase{
-		kind: policy.APIKindLlmProvider, source: policy.FaultSourceGateway, policy: "x", status: 422,
-		body: []byte(`{"error":{"message":"keep me","type":"invalid_request_error","param":null,"code":null}}`),
-	})
-	if resp != nil {
-		t.Fatalf("disabling message recovery must not make the policy rewrite an envelope, got %s", resp.Body)
+	backend := c
+	backend.source = policy.FaultSourceBackend
+	if run(t, mustPolicy(t, nil), backend) != nil {
+		t.Fatalf("a backend error must pass through")
 	}
 }

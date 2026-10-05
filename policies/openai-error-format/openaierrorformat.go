@@ -18,6 +18,10 @@
 // Package openaierrorformat is a fault policy that returns the gateway-produced errors of
 // an LlmProvider or LlmProxy API in the OpenAI error envelope, so OpenAI SDK clients can
 // parse them. It runs only on the fault path and changes nothing on a successful request.
+//
+// The formatting is sdk/core/utils/openaierror, shared with the gateway-wide
+// wso2_apip_sys_llm_openai_errors system policy so the two cannot drift. This package only
+// parses the policy's parameters and guards the call.
 package openaierrorformat
 
 import (
@@ -25,9 +29,9 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"net/http"
 
 	policy "github.com/wso2/api-platform/sdk/core/policy/v1alpha2"
+	"github.com/wso2/api-platform/sdk/core/utils/openaierror"
 )
 
 const (
@@ -35,7 +39,7 @@ const (
 
 	// defaultMaxInspectBytes bounds how much of an error body is parsed to recover the
 	// rejecting policy's message.
-	defaultMaxInspectBytes = 64 * 1024
+	defaultMaxInspectBytes = openaierror.DefaultMaxInspectBytes
 )
 
 // Policy renders gateway-produced errors on LLM APIs in the OpenAI error envelope.
@@ -127,86 +131,5 @@ func (p *Policy) OnFault(
 			resp = nil
 		}
 	}()
-	return p.format(faultCtx)
-}
-
-// format decides whether the error is one this policy owns and, if so, builds the
-// replacement response.
-//
-// The gates run in a fixed order and each one returns nil, which keeps the error as it is.
-func (p *Policy) format(faultCtx *policy.FaultContext) *policy.FaultResponse {
-	// Only LLM APIs, whose callers are OpenAI SDKs. Checked before anything else is read.
-	if faultCtx.APIKind != policy.APIKindLlmProvider && faultCtx.APIKind != policy.APIKindLlmProxy {
-		return nil
-	}
-	// A streamed response whose headers already went out can be observed but not changed.
-	if faultCtx.ResponseCommitted {
-		return nil
-	}
-	if !gatewayProduced(faultCtx) {
-		return nil
-	}
-	// Already the OpenAI envelope — written by another fault policy, or by this one attached
-	// at a second level. Leaving it makes the policy idempotent.
-	if b := faultCtx.ResponseBody; b != nil && b.Present && !isEncoded(faultCtx.ResponseHeaders) &&
-		isOpenAIEnvelope(b.Content) {
-		return nil
-	}
-
-	status := faultCtx.ResponseStatus
-	var found bodyInfo
-	if b := faultCtx.ResponseBody; b != nil && b.Present {
-		found = inspectBody(b.Content, faultCtx.ResponseHeaders, p.maxInspectBytes)
-	}
-
-	// The message, in priority order: what the failing policy described, what it wrote in
-	// its own body, then the status text.
-	message := ""
-	if faultCtx.Fault != nil {
-		message = faultCtx.Fault.Message
-	}
-	if message == "" {
-		message = found.message
-	}
-	if message == "" {
-		message = http.StatusText(status)
-	}
-	if message == "" {
-		message = "Request failed"
-	}
-
-	body, err := buildEnvelope(faultCtx.Fault, status, message, found.guardrail)
-	if err != nil {
-		slog.Error("openai-error-format: could not render the envelope, keeping the original error",
-			"policy", policyName, "route", faultCtx.RouteKey, "error", err)
-		return nil
-	}
-
-	resp := &policy.FaultResponse{
-		Body:         body,
-		HeadersToSet: map[string]string{"content-type": "application/json"},
-	}
-	// The replacement body is plain JSON, so an encoding the original carried no longer applies.
-	if faultCtx.ResponseHeaders.Has("content-encoding") {
-		resp.HeadersToRemove = []string{"content-encoding"}
-	}
-	return resp
-}
-
-// gatewayProduced reports whether the gateway wrote this error, as opposed to the backend.
-//
-// A policy rejection or engine failure (gateway) and a reply the proxy generated because
-// the attempt failed (router) are the gateway's. The backend's own error is passed through:
-// it is the provider's real error, and OpenAI-compatible providers already use this shape.
-// When provenance is missing, only a failure a policy is named for is known to be the
-// gateway's; anything else may be a backend error from a router that reports no source.
-func gatewayProduced(faultCtx *policy.FaultContext) bool {
-	switch faultCtx.Source {
-	case policy.FaultSourceGateway, policy.FaultSourceRouter:
-		return true
-	case policy.FaultSourceBackend, policy.FaultSourceNoRoute:
-		return false
-	default:
-		return faultCtx.Policy != ""
-	}
+	return openaierror.Format(faultCtx, openaierror.Options{MaxInspectBytes: p.maxInspectBytes})
 }
